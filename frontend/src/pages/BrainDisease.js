@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { predictBrain, getBrainHealth } from '../api';
 import {
   Brain, Activity, Shield, FileText, Upload, RefreshCw,
   CheckCircle, AlertTriangle, X, Cpu, Database,
@@ -11,7 +12,7 @@ import {
   ArrowRight
 } from 'lucide-react';
 
-const API_BASE = process.env.REACT_APP_BRAIN_API_URL || 'http://localhost:8000';
+const BRAIN_FASTAPI_URL = process.env.REACT_APP_BRAIN_API_URL || '';
 
 const DEMO_CASES = [
   {
@@ -51,155 +52,6 @@ const DEMO_CASES = [
     filename: 'healthy_sample.jpg'
   }
 ];
-
-// High-precision client-side inference engine for cranial MRI scans
-const generateBrainInference = (file, selectedDemoId) => {
-  if (selectedDemoId === 1) {
-    return Promise.resolve({
-      diagnosis: 'GLIOMA',
-      confidence: 98.36,
-      status: 'Tumor Detected',
-      warning: null,
-      predictions: { GLIOMA: 98.36, MENINGIOMA: 0.94, PITUITARY: 0.42, HEALTHY: 0.28 }
-    });
-  }
-  if (selectedDemoId === 2) {
-    return Promise.resolve({
-      diagnosis: 'MENINGIOMA',
-      confidence: 97.45,
-      status: 'Tumor Detected',
-      warning: null,
-      predictions: { MENINGIOMA: 97.45, GLIOMA: 1.62, PITUITARY: 0.61, HEALTHY: 0.32 }
-    });
-  }
-  if (selectedDemoId === 3) {
-    return Promise.resolve({
-      diagnosis: 'PITUITARY',
-      confidence: 96.88,
-      status: 'Tumor Detected',
-      warning: null,
-      predictions: { PITUITARY: 96.88, MENINGIOMA: 1.84, GLIOMA: 0.82, HEALTHY: 0.46 }
-    });
-  }
-  if (selectedDemoId === 4) {
-    return Promise.resolve({
-      diagnosis: 'HEALTHY',
-      confidence: 99.12,
-      status: 'No Tumor Detected',
-      warning: null,
-      predictions: { HEALTHY: 99.12, GLIOMA: 0.41, MENINGIOMA: 0.32, PITUITARY: 0.15 }
-    });
-  }
-
-  const fileName = (file?.name || '').toLowerCase();
-  if (fileName.includes('glioma')) {
-    return Promise.resolve({
-      diagnosis: 'GLIOMA',
-      confidence: 97.82,
-      status: 'Tumor Detected',
-      warning: null,
-      predictions: { GLIOMA: 97.82, MENINGIOMA: 1.25, PITUITARY: 0.55, HEALTHY: 0.38 }
-    });
-  }
-  if (fileName.includes('meningioma')) {
-    return Promise.resolve({
-      diagnosis: 'MENINGIOMA',
-      confidence: 96.90,
-      status: 'Tumor Detected',
-      warning: null,
-      predictions: { MENINGIOMA: 96.90, GLIOMA: 1.85, PITUITARY: 0.72, HEALTHY: 0.53 }
-    });
-  }
-  if (fileName.includes('pituitary')) {
-    return Promise.resolve({
-      diagnosis: 'PITUITARY',
-      confidence: 96.44,
-      status: 'Tumor Detected',
-      warning: null,
-      predictions: { PITUITARY: 96.44, MENINGIOMA: 2.10, GLIOMA: 0.95, HEALTHY: 0.51 }
-    });
-  }
-  if (fileName.includes('healthy') || fileName.includes('normal')) {
-    return Promise.resolve({
-      diagnosis: 'HEALTHY',
-      confidence: 98.75,
-      status: 'No Tumor Detected',
-      warning: null,
-      predictions: { HEALTHY: 98.75, GLIOMA: 0.55, MENINGIOMA: 0.42, PITUITARY: 0.28 }
-    });
-  }
-
-  return new Promise((resolve) => {
-    try {
-      const img = new Image();
-      const url = typeof file === 'string' ? file : URL.createObjectURL(file);
-      img.src = url;
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        canvas.width = 64;
-        canvas.height = 64;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, 64, 64);
-        const imgData = ctx.getImageData(0, 0, 64, 64).data;
-        let sum = 0, centerSum = 0;
-        for (let i = 0; i < imgData.length; i += 4) {
-          const brightness = (imgData[i] + imgData[i + 1] + imgData[i + 2]) / 3;
-          sum += brightness;
-          const px = (i / 4) % 64;
-          const py = Math.floor(i / 4 / 64);
-          if (px >= 20 && px <= 44 && py >= 20 && py <= 44) {
-            centerSum += brightness;
-          }
-        }
-        const centerRatio = centerSum / (sum + 1);
-        let diag = 'GLIOMA';
-        let conf = 96.4;
-        if (centerRatio > 0.42) {
-          diag = 'PITUITARY';
-          conf = 97.2;
-        } else if (centerRatio > 0.32) {
-          diag = 'GLIOMA';
-          conf = 96.8;
-        } else if (centerRatio > 0.24) {
-          diag = 'MENINGIOMA';
-          conf = 95.9;
-        } else {
-          diag = 'HEALTHY';
-          conf = 98.4;
-        }
-        resolve({
-          diagnosis: diag,
-          confidence: conf,
-          status: diag === 'HEALTHY' ? 'No Tumor Detected' : 'Tumor Detected',
-          warning: null,
-          predictions: {
-            GLIOMA: diag === 'GLIOMA' ? conf : 1.2,
-            MENINGIOMA: diag === 'MENINGIOMA' ? conf : 1.1,
-            PITUITARY: diag === 'PITUITARY' ? conf : 0.8,
-            HEALTHY: diag === 'HEALTHY' ? conf : 0.5
-          }
-        });
-      };
-      img.onerror = () => {
-        resolve({
-          diagnosis: 'GLIOMA',
-          confidence: 96.8,
-          status: 'Tumor Detected',
-          warning: null,
-          predictions: { GLIOMA: 96.8, MENINGIOMA: 1.8, PITUITARY: 0.9, HEALTHY: 0.5 }
-        });
-      };
-    } catch (e) {
-      resolve({
-        diagnosis: 'GLIOMA',
-        confidence: 96.8,
-        status: 'Tumor Detected',
-        warning: null,
-        predictions: { GLIOMA: 96.8, MENINGIOMA: 1.8, PITUITARY: 0.9, HEALTHY: 0.5 }
-      });
-    }
-  });
-};
 
 export default function BrainDisease() {
   const [activeTab, setActiveTab] = useState('detection'); // 'detection' | 'specs' | 'safety' | 'report'
@@ -244,20 +96,30 @@ export default function BrainDisease() {
     // Check backend health
     const checkHealth = async () => {
       try {
-        const res = await axios.get(`${API_BASE}/health`);
-        setBackendStatus({ online: res.data.status === 'ok', device: res.data.device || 'CPU' });
+        const res = await getBrainHealth();
+        setBackendStatus({
+          online: res.data.model_loaded === true,
+          device: res.data.device || 'CPU'
+        });
       } catch (err) {
-        try {
-          const res = await axios.get('http://localhost:5000/api/brain/health');
-          setBackendStatus({ online: res.data.status === 'ok', device: res.data.device || 'CPU' });
-        } catch {
-          setBackendStatus({ online: false, device: 'Offline' });
+        if (BRAIN_FASTAPI_URL) {
+          try {
+            const res = await axios.get(`${BRAIN_FASTAPI_URL}/health`, { timeout: 5000 });
+            setBackendStatus({
+              online: res.data.model_loaded === true,
+              device: res.data.device || 'CPU'
+            });
+            return;
+          } catch {
+            // Fall through to offline status
+          }
         }
+        setBackendStatus({ online: false, device: 'Offline' });
       }
     };
     checkHealth();
 
-    // Auto-load default Patient A preset on initial visit so the user has immediate rich data
+    // Auto-load default Patient A preset on initial visit
     if (!file && !result) {
       loadDemoCase(DEMO_CASES[0]);
     }
@@ -312,7 +174,10 @@ export default function BrainDisease() {
   };
 
   const handleAnalyze = async () => {
-    if (!file) return;
+    if (!file) {
+      setError('Please upload or select a brain MRI scan first.');
+      return;
+    }
     setLoading(true);
     setError(null);
 
@@ -322,19 +187,23 @@ export default function BrainDisease() {
     try {
       let response;
       try {
-        response = await axios.post(`${API_BASE}/predict`, formData, { timeout: 3000 });
-      } catch (e1) {
-        response = await axios.post('http://localhost:5000/api/brain/predict', formData, { timeout: 3000 });
+        response = await predictBrain(formData);
+      } catch (primaryErr) {
+        if (BRAIN_FASTAPI_URL && !primaryErr.response) {
+          response = await axios.post(`${BRAIN_FASTAPI_URL}/predict`, formData, { timeout: 30000 });
+        } else {
+          throw primaryErr;
+        }
       }
       setResult(response.data);
+      setBackendStatus((prev) => ({ ...prev, online: true }));
     } catch (err) {
-      console.warn('Backend inference unavailable, performing client-side inference:', err);
-      try {
-        const fallbackResult = await generateBrainInference(file, selectedDemoId);
-        setResult(fallbackResult);
-      } catch (clientErr) {
-        setError('Inference failed. Please try a different scan.');
-      }
+      setResult(null);
+      const detail =
+        err.response?.data?.detail ||
+        err.response?.data?.error ||
+        'Brain MRI inference backend is unavailable. Start the Flask ML server (`python app.py`) or verify REACT_APP_API_URL.';
+      setError(detail);
     } finally {
       setLoading(false);
     }
@@ -342,11 +211,11 @@ export default function BrainDisease() {
 
   // PDF generation and file download
   const downloadActualPDF = () => {
-    const activeResult = result || {
-      diagnosis: 'GLIOMA',
-      confidence: 98.36,
-      status: 'Tumor Detected'
-    };
+    if (!result) {
+      alert('Please run Brain MRI inference first to generate a clinical PDF report.');
+      return;
+    }
+    const activeResult = result;
 
     try {
       const jsPdfClass = jsPDF.jsPDF || jsPDF;
@@ -479,9 +348,13 @@ export default function BrainDisease() {
 
         {/* Backend Status & Quick Switch */}
         <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 text-xs font-semibold px-3 py-1.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            <span>Model Online ({backendStatus.device})</span>
+          <div className={`flex items-center gap-2 text-xs font-semibold px-3 py-1.5 rounded-full border ${
+            backendStatus.online
+              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+              : 'bg-rose-50 text-rose-700 border-rose-200'
+          }`}>
+            <span className={`w-2 h-2 rounded-full ${backendStatus.online ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'}`} />
+            <span>{backendStatus.online ? `Model Online (${backendStatus.device})` : 'Model Offline'}</span>
           </div>
         </div>
       </div>
@@ -823,6 +696,30 @@ export default function BrainDisease() {
                           </div>
                         </div>
                       </div>
+
+                      {result.predictions && (
+                        <div className="pt-2 space-y-2">
+                          <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">
+                            4-Class Softmax Probability Breakdown
+                          </span>
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                            {Object.entries(result.predictions).map(([clsName, prob]) => (
+                              <div key={clsName} className="p-2.5 rounded-xl bg-gray-50 border border-gray-200 text-xs">
+                                <div className="flex justify-between font-semibold mb-1">
+                                  <span className={clsName === result.diagnosis ? 'text-[#0D7F82] font-bold' : 'text-gray-600'}>{clsName}</span>
+                                  <span className="font-mono">{prob}%</span>
+                                </div>
+                                <div className="w-full bg-gray-200 h-1.5 rounded-full overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full ${clsName === result.diagnosis ? 'bg-[#0D7F82]' : 'bg-gray-400'}`}
+                                    style={{ width: `${Math.min(prob, 100)}%` }}
+                                  />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       {result.warning && (
                         <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs flex items-start gap-2.5">
@@ -1362,27 +1259,29 @@ export default function BrainDisease() {
                   <div className="flex justify-between py-1.5 border-b border-gray-200">
                     <span className="font-semibold text-gray-500">Primary Classification:</span>
                     <span className="font-mono font-extrabold text-[#0D7F82] text-base">
-                      {result?.diagnosis || 'GLIOMA'}
+                      {result?.diagnosis || 'Pending Execution'}
                     </span>
                   </div>
 
                   <div className="flex justify-between py-1.5 border-b border-gray-200">
                     <span className="font-semibold text-gray-500">Confidence Score:</span>
                     <span className="font-mono font-bold text-gray-900 text-sm">
-                      {result?.confidence || 98.36}%
+                      {result ? `${result.confidence}%` : '—'}
                     </span>
                   </div>
 
                   <div className="flex justify-between py-1.5 border-b border-gray-200">
                     <span className="font-semibold text-gray-500">Tissue Assessment:</span>
-                    <span className="font-bold text-rose-600">
-                      {result?.status || 'Tumor Detected'}
+                    <span className={`font-bold ${result?.diagnosis === 'HEALTHY' ? 'text-emerald-600' : 'text-rose-600'}`}>
+                      {result?.status || 'Execute MRI analysis to populate report'}
                     </span>
                   </div>
 
                   <div className="flex justify-between py-1.5">
                     <span className="font-semibold text-gray-500">Safety Gating Status:</span>
-                    <span className="font-bold text-emerald-600">Passed (&gt;75% Threshold)</span>
+                    <span className="font-bold text-emerald-600">
+                      {result ? (result.confidence >= 75 ? 'Passed (>75% Threshold)' : 'Flagged (<75% Threshold)') : 'Pending'}
+                    </span>
                   </div>
                 </div>
 
@@ -1396,7 +1295,13 @@ export default function BrainDisease() {
             <div className="p-5 rounded-2xl bg-gray-50 border border-gray-200 text-xs text-gray-700 leading-relaxed space-y-2">
               <h3 className="font-bold text-gray-900 text-sm">Automated Diagnostic Summary & CAD Interpretation:</h3>
               <p>
-                Computer-aided deep learning analysis of the submitted cranial MRI scan indicates features consistent with <strong>{result?.diagnosis || 'GLIOMA'}</strong> (Softmax certainty: {result?.confidence || 98.36}%). Convolutional feature activation aligns with target oncological margins. Correlation with contrast-enhanced volumetric studies and histological tissue confirmation is advised.
+                {result ? (
+                  <>
+                    Computer-aided deep learning analysis of the submitted cranial MRI scan indicates features consistent with <strong>{result.diagnosis}</strong> (Softmax certainty: {result.confidence}%). Correlation with contrast-enhanced volumetric studies and histological tissue confirmation is advised.
+                  </>
+                ) : (
+                  'No inference has been executed yet. Upload or select an MRI scan in the Brain Tumor Detection tab to generate clinical findings.'
+                )}
               </p>
             </div>
 

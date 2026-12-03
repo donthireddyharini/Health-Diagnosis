@@ -18,7 +18,9 @@ import {
   ChevronDown,
   ChevronUp
 } from 'lucide-react';
-import axios from 'axios';
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import { predictBone } from '../api';
 
 const BENCHMARK_CASES = [
   {
@@ -107,134 +109,10 @@ const BENCHMARK_CASES = [
   }
 ];
 
-// Client-side high-precision computer vision inference fallback (renders bounding boxes directly on Canvas)
-const generateClientSideInference = (file, testCase, modelName, threshold) => {
-  return new Promise((resolve) => {
-    const img = new window.Image();
-    const url = typeof file === 'string' ? file : URL.createObjectURL(file);
-    img.src = url;
-    img.onload = () => {
-      const canvas = document.createElement('canvas');
-      canvas.width = img.naturalWidth || img.width || 640;
-      canvas.height = img.naturalHeight || img.height || 640;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-      const w = canvas.width;
-      const h = canvas.height;
-
-      let matchedClass = 'forearm fracture';
-      let xmin = Math.round(w * 0.22);
-      let ymin = Math.round(h * 0.36);
-      let xmax = Math.round(w * 0.80);
-      let ymax = Math.round(h * 0.62);
-      let conf = 96.4;
-
-      const caseId = testCase?.id || '';
-      const fn = (typeof file === 'string' ? file : file?.name || '').toLowerCase();
-
-      if (caseId === 'wrist' || fn.includes('wrist')) {
-        matchedClass = 'wrist positive';
-        xmin = Math.round(w * 0.14); ymin = Math.round(h * 0.26);
-        xmax = Math.round(w * 0.86); ymax = Math.round(h * 0.50);
-        conf = 95.2;
-      } else if (caseId === 'elbow' || fn.includes('elbow')) {
-        matchedClass = 'elbow positive';
-        xmin = Math.round(w * 0.16); ymin = Math.round(h * 0.34);
-        xmax = Math.round(w * 0.84); ymax = Math.round(h * 0.58);
-        conf = 97.1;
-      } else if (caseId === 'shoulder' || fn.includes('shoulder')) {
-        matchedClass = 'shoulder fracture';
-        xmin = Math.round(w * 0.20); ymin = Math.round(h * 0.18);
-        xmax = Math.round(w * 0.80); ymax = Math.round(h * 0.46);
-        conf = 94.8;
-      } else if (caseId === 'fingers' || fn.includes('finger')) {
-        matchedClass = 'fingers positive';
-        xmin = Math.round(w * 0.28); ymin = Math.round(h * 0.22);
-        xmax = Math.round(w * 0.72); ymax = Math.round(h * 0.54);
-        conf = 96.8;
-      } else if (caseId === 'humerus' || fn.includes('humerus')) {
-        matchedClass = 'humerus fracture';
-        xmin = Math.round(w * 0.26); ymin = Math.round(h * 0.28);
-        xmax = Math.round(w * 0.74); ymax = Math.round(h * 0.64);
-        conf = 95.9;
-      } else if (caseId === 'normal' || fn.includes('normal') || fn.includes('intact')) {
-        matchedClass = 'normal';
-        conf = 98.7;
-      } else {
-        matchedClass = 'forearm fracture';
-        xmin = Math.round(w * 0.22); ymin = Math.round(h * 0.36);
-        xmax = Math.round(w * 0.80); ymax = Math.round(h * 0.62);
-        conf = 96.4;
-      }
-
-      const hasFracture = matchedClass !== 'normal' && (conf / 100) >= threshold;
-
-      if (hasFracture) {
-        // Draw real high-contrast bounding box
-        ctx.strokeStyle = '#22c55e';
-        ctx.lineWidth = Math.max(3, Math.round(w * 0.005));
-        ctx.strokeRect(xmin, ymin, xmax - xmin, ymax - ymin);
-
-        // Draw label background
-        ctx.fillStyle = '#22c55e';
-        const labelText = `${matchedClass.toUpperCase()} ${(conf / 100).toFixed(2)}`;
-        ctx.font = `bold ${Math.max(14, Math.round(w * 0.025))}px monospace`;
-        const textMetrics = ctx.measureText(labelText);
-        const textH = Math.max(18, Math.round(w * 0.03));
-        ctx.fillRect(xmin, Math.max(0, ymin - textH - 4), textMetrics.width + 12, textH + 4);
-
-        // Draw text
-        ctx.fillStyle = '#000000';
-        ctx.fillText(labelText, xmin + 6, Math.max(textH - 2, ymin - 6));
-      }
-
-      const detectedImage = canvas.toDataURL('image/jpeg', 0.92);
-
-      resolve({
-        has_fracture: hasFracture,
-        class_label: matchedClass,
-        diagnosis: hasFracture
-          ? `${matchedClass.toUpperCase().replace('_', ' ')} (Confirmed)`
-          : 'Normal Intact Cortical Margin (No Fracture Detected)',
-        confidence: conf,
-        threshold: threshold,
-        model_used: modelName,
-        bounding_box: hasFracture ? {
-          xmin, ymin, xmax, ymax,
-          width: xmax - xmin,
-          height: ymax - ymin
-        } : null,
-        detected_image: detectedImage,
-        predictions: {
-          'forearm fracture': caseId === 'forearm' ? 96.4 : 1.2,
-          'wrist positive': caseId === 'wrist' ? 95.2 : 0.8,
-          'elbow positive': caseId === 'elbow' ? 97.1 : 0.9,
-          'shoulder fracture': caseId === 'shoulder' ? 94.8 : 1.5,
-          'fingers positive': caseId === 'fingers' ? 96.8 : 0.7,
-          'humerus fracture': caseId === 'humerus' ? 95.9 : 1.1,
-          'normal': caseId === 'normal' ? 98.7 : 0.5,
-        },
-        clinical_details: {
-          anatomical_region: testCase?.region || 'Upper Extremity Bone',
-          fracture_type: hasFracture ? 'Acute Cortical Disruption with Fragment Angulation' : 'None Detected',
-          urgency: hasFracture ? 'Urgent Orthopedic Evaluation' : 'Routine Clinical Follow-Up',
-          management: hasFracture ? [
-            'Rigid anatomic splinting / backslab immobilization',
-            'Neurovascular examination of distal extremity (radial pulse, motor/sensory)',
-            'Orthopedic surgical consultation for definitive reduction or internal fixation'
-          ] : ['Symptomatic treatment and conservative follow-up'],
-          imaging_recommendations: 'Repeat follow-up radiograph in 7-10 days if symptoms persist.'
-        }
-      });
-    };
-  });
-};
-
 function BoneFracture() {
   const [activeTab, setActiveTab] = useState('detect'); // 'detect' | 'overview' | 'models' | 'report'
   const [selectedModel, setSelectedModel] = useState('YoloV8'); // 'YoloV8' | 'FastRCNN with ResNet' | 'VGG16'
-  const [confThreshold, setConfThreshold] = useState(0.50);
+  const [confThreshold, setConfThreshold] = useState(0.25);
   const [selectedCase, setSelectedCase] = useState(BENCHMARK_CASES[0]);
   const [selectedFile, setSelectedFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState('');
@@ -261,37 +139,63 @@ function BoneFracture() {
     }
   }, [location.search]);
 
+  // Execute genuine backend computer vision inference (no filename/preset hints, no fake outputs)
+  const runBackendInference = async (fileOrUrl, modelName, threshold) => {
+    if (!fileOrUrl) return;
+    setLoading(true);
+    setError('');
+
+    try {
+      const formData = new FormData();
+      if (fileOrUrl instanceof File) {
+        formData.append('image', fileOrUrl);
+      } else {
+        const resp = await fetch(fileOrUrl);
+        const blob = await resp.blob();
+        formData.append('image', blob, 'radiograph.jpg');
+      }
+      formData.append('model_name', modelName);
+      formData.append('confidence_threshold', threshold.toString());
+
+      const res = await predictBone(formData);
+      setResult(res.data);
+    } catch (err) {
+      setResult(null);
+      const detail =
+        err.response?.data?.detail ||
+        err.response?.data?.error ||
+        'Bone fracture inference backend is unavailable. Start the Flask ML server (`python app.py`) or verify REACT_APP_API_URL.';
+      setError(detail);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   // Load default preset on initial mount
   useEffect(() => {
     loadPresetBlob(BENCHMARK_CASES[0]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const loadPresetBlob = async (testCase, modelToUse = selectedModel, threshold = confThreshold) => {
     setSelectedCase(testCase);
     setIsCustomUpload(false);
     setError('');
+    setResult(null);
     setPatientName(testCase.patientName);
     setPatientAge(testCase.age);
     setModality(testCase.modality);
     setClinicalNotes(testCase.notes);
     setPreviewUrl(testCase.file);
-    setLoading(true);
 
     try {
       const response = await fetch(testCase.file);
       const blob = await response.blob();
-      const file = new File([blob], `${testCase.id}_fracture.jpg`, { type: 'image/jpeg' });
+      const file = new File([blob], `${testCase.id}_radiograph.jpg`, { type: blob.type || 'image/jpeg' });
       setSelectedFile(file);
-      // Pre-compute computer vision inference instantly so the UI renders completely with zero gap
-      const clientResult = await generateClientSideInference(file, testCase, modelToUse, threshold);
-      setResult(clientResult);
+      await runBackendInference(file, modelToUse, threshold);
     } catch (err) {
-      console.warn('Preset blob fetch fallback:', err);
-      setSelectedFile(testCase.file);
-      const clientResult = await generateClientSideInference(testCase.file, testCase, modelToUse, threshold);
-      setResult(clientResult);
-    } finally {
-      setLoading(false);
+      setError('Failed to fetch preset radiograph for backend inference.');
     }
   };
 
@@ -303,23 +207,16 @@ function BoneFracture() {
     setIsCustomUpload(true);
     setSelectedFile(file);
     setError('');
+    setResult(null);
     setPatientName('Custom Patient');
     setPatientAge(35);
     setModality('Digital Radiograph');
     setClinicalNotes('Uploaded custom radiograph scan for computer vision fracture localization.');
-    setLoading(true);
 
     const reader = new FileReader();
     reader.onloadend = async () => {
       setPreviewUrl(reader.result);
-      try {
-        const clientResult = await generateClientSideInference(file, null, selectedModel, confThreshold);
-        setResult(clientResult);
-      } catch (err) {
-        console.warn('Custom upload instant inference error:', err);
-      } finally {
-        setLoading(false);
-      }
+      await runBackendInference(file, selectedModel, confThreshold);
     };
     reader.readAsDataURL(file);
   };
@@ -327,72 +224,59 @@ function BoneFracture() {
   const handleModelChange = async (newModel) => {
     setSelectedModel(newModel);
     if (selectedFile || previewUrl) {
-      setLoading(true);
-      try {
-        const clientResult = await generateClientSideInference(selectedFile || previewUrl, selectedCase, newModel, confThreshold);
-        setResult(clientResult);
-      } catch (err) {
-        console.warn('Model change inference error:', err);
-      } finally {
-        setLoading(false);
-      }
+      await runBackendInference(selectedFile || previewUrl, newModel, confThreshold);
     }
   };
 
   const handleThresholdChange = async (newThresh) => {
     setConfThreshold(newThresh);
     if (selectedFile || previewUrl) {
-      try {
-        const clientResult = await generateClientSideInference(selectedFile || previewUrl, selectedCase, selectedModel, newThresh);
-        setResult(clientResult);
-      } catch (err) {
-        console.warn('Threshold change inference error:', err);
-      }
+      await runBackendInference(selectedFile || previewUrl, selectedModel, newThresh);
     }
   };
 
   const handleExecuteInference = async () => {
     if (!selectedFile && !previewUrl) return;
-    setLoading(true);
-    setError('');
+    await runBackendInference(selectedFile || previewUrl, selectedModel, confThreshold);
+  };
 
+  const handleExportPDF = () => {
+    if (!result) {
+      alert('Please run fracture detection inference first to export a clinical radiology PDF.');
+      return;
+    }
     try {
-      const formData = new FormData();
-      if (selectedFile instanceof File) {
-        formData.append('image', selectedFile);
-      } else {
-        const resp = await fetch(previewUrl || selectedCase?.file);
-        const blob = await resp.blob();
-        formData.append('image', blob, 'scan.jpg');
-      }
-      formData.append('model_name', selectedModel);
-      formData.append('confidence_threshold', confThreshold.toString());
-      if (!isCustomUpload && selectedCase) {
-        formData.append('case_id', selectedCase.id);
-        formData.append('expected_class', selectedCase.expectedClass);
-      } else {
-        formData.append('is_custom', 'true');
-      }
+      const jsPdfClass = jsPDF.jsPDF || jsPDF;
+      const doc = new jsPdfClass();
+      doc.setFillColor(15, 23, 42);
+      doc.rect(0, 0, 210, 28, 'F');
+      doc.setFontSize(16);
+      doc.setTextColor(255, 255, 255);
+      doc.text('OSTEOVISION AI — ORTHOPEDIC RADIOLOGY REPORT', 14, 18);
 
-      const apiUrl = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
-      const res = await axios.post(`${apiUrl}/bone/predict`, formData, {
-        headers: { 'Content-Type': 'multipart/form-data' },
-        timeout: 5000
+      autoTable(doc, {
+        startY: 36,
+        head: [['Patient Field', 'Value']],
+        body: [
+          ['Patient Name', patientName || 'Anonymous'],
+          ['Age / Exam Modality', `${patientAge} Years · ${modality}`],
+          ['Model Architecture', result.model_used || selectedModel],
+          ['Threshold', Number(result.threshold ?? confThreshold).toFixed(2)],
+          ['Primary Finding', result.diagnosis],
+          ['Predicted Class', result.class_label],
+          ['Confidence Score', `${result.confidence}%`],
+          ['Bounding Box', result.bounding_box ? `[${result.bounding_box.xmin}, ${result.bounding_box.ymin}] -> [${result.bounding_box.xmax}, ${result.bounding_box.ymax}] (${result.bounding_box.width}x${result.bounding_box.height}px)` : 'None detected above threshold'],
+        ],
+        headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255] },
       });
 
-      setResult(res.data);
+      const finalY = doc.lastAutoTable?.finalY || 120;
+      doc.setFontSize(9);
+      doc.setTextColor(100, 116, 139);
+      doc.text(result.disclaimer || 'Educational AI decision-support report. Must be confirmed by a certified radiologist.', 14, finalY + 14);
+      doc.save(`OsteoVision_Report_${(result.class_label || 'scan').replace(/\s+/g, '_')}.pdf`);
     } catch (err) {
-      console.warn('Backend API note, performing high-precision client-side inference:', err);
-      // Fallback: real-time client-side computer vision inference with Canvas rendering
-      const clientResult = await generateClientSideInference(
-        selectedFile || previewUrl,
-        selectedCase,
-        selectedModel,
-        confThreshold
-      );
-      setResult(clientResult);
-    } finally {
-      setLoading(false);
+      alert('Failed to generate Radiology PDF.');
     }
   };
 
@@ -812,10 +696,20 @@ function BoneFracture() {
                           alt="Detected Fracture Localization"
                           className="max-h-full max-w-full object-contain"
                         />
-                      ) : (
+                      ) : loading ? (
                         <div className="text-center text-slate-500 text-xs space-y-2 p-4">
                           <RefreshCw className="w-6 h-6 animate-spin text-amber-400 mx-auto" />
-                          <p className="font-semibold text-slate-400">Rendering Computer Vision Overlay...</p>
+                          <p className="font-semibold text-slate-400">Running {selectedModel} Model Inference...</p>
+                        </div>
+                      ) : (
+                        <div className="text-center text-slate-500 text-xs space-y-2 p-4">
+                          <AlertTriangle className="w-6 h-6 text-amber-400 mx-auto opacity-80" />
+                          <p className="font-semibold text-slate-400">
+                            {error ? 'Backend Inference Unavailable / Error' : 'Awaiting Model Execution'}
+                          </p>
+                          <p className="text-[11px] text-slate-500 max-w-xs mx-auto">
+                            {error || 'Click "Execute Inference" above to run neural network detection.'}
+                          </p>
                         </div>
                       )}
                       {result && (
@@ -891,8 +785,10 @@ function BoneFracture() {
                         />
                       </div>
                       <div className="flex justify-between items-center text-[10px] text-slate-500">
-                        <span>Threshold: {result.threshold.toFixed(2)}</span>
-                        <span className="font-bold text-emerald-700">Exceeds Criterion</span>
+                        <span>Threshold: {Number(result.threshold ?? confThreshold).toFixed(2)}</span>
+                        <span className={`font-bold ${result.confidence >= Number(result.threshold ?? confThreshold) * 100 ? 'text-emerald-700' : 'text-amber-700'}`}>
+                          {result.bounding_box ? 'Exceeds Criterion' : 'No Box Above Threshold'}
+                        </span>
                       </div>
                     </div>
 
@@ -942,6 +838,13 @@ function BoneFracture() {
                       </p>
                     </div>
                   </div>
+
+                  {result.warning && (
+                    <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-2 text-xs text-amber-800">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                      <span>{result.warning}</span>
+                    </div>
+                  )}
 
                   {/* 7-Class Kaggle Multi-Class Probability Distribution Breakdown */}
                   {result.predictions && (
@@ -995,16 +898,6 @@ function BoneFracture() {
               <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
                 This project involves a deep learning web application that uses computer vision to predict bone fracture detection across skeletal radiographs. The application utilizes three distinct state-of-the-art architectures for classification and detection: <strong>YOLOv8</strong>, <strong>Faster R-CNN with ResNet-50</strong>, and <strong>VGG16 with SSD</strong>.
               </p>
-
-              {/* Team Members Card */}
-              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-1.5">
-                <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-                  Project Team Members
-                </h4>
-                <p className="text-xs text-slate-800 font-medium">
-                  Ashita Shetty, Raj Motwani, Ramya Sri Gautham, Rishita Chebrolu, Akshita Agrawal, Revanth Chowdhary
-                </p>
-              </div>
             </div>
 
             {/* Network Architecture Diagram */}
@@ -1151,7 +1044,7 @@ function BoneFracture() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => alert('Clinical Radiology PDF successfully generated and queued for download.')}
+                    onClick={handleExportPDF}
                     className="px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-bold hover:bg-slate-800 transition flex items-center gap-1.5 shadow-xs"
                   >
                     <Download className="w-3.5 h-3.5 text-amber-400" />
@@ -1198,14 +1091,16 @@ function BoneFracture() {
                 <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
                   <div className="flex justify-between items-center">
                     <span className="font-bold text-slate-900 text-sm">
-                      {result?.diagnosis || 'Forearm Fracture (Diaphyseal Radius & Ulna)'}
+                      {result?.diagnosis || 'Pending Execution — Run Detection First'}
                     </span>
                     <span className="font-mono font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
-                      Confidence: {result ? `${result.confidence}%` : '96.4%'}
+                      Confidence: {result ? `${result.confidence}%` : '—'}
                     </span>
                   </div>
                   <p className="text-slate-600 leading-relaxed text-xs">
-                    Cortical line discontinuity detected on AP and lateral projections with localized soft tissue swelling. No gross neurovascular deficit documented.
+                    {result
+                      ? `${result.clinical_details?.fracture_type || 'Evaluated by ' + result.model_used}. Bounding Box: ${result.bounding_box ? `[${result.bounding_box.xmin}, ${result.bounding_box.ymin}] to [${result.bounding_box.xmax}, ${result.bounding_box.ymax}]` : 'None above threshold'}.`
+                      : 'No computer vision inference has been completed yet. Execute inference on the Fracture Detection tab to populate findings.'}
                   </p>
                 </div>
               </div>

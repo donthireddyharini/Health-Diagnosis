@@ -82,3 +82,6 @@ htmlcov/
 *.bak
 *.tmp
 temp/
+.vercel
+.env*
+current_cloudflare_url.txt

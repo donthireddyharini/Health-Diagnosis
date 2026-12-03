@@ -93,7 +93,7 @@ function Consultations({ user }) {
               {user.is_doctor ? 'Patient Consultations' : 'My Consultations'}
             </h1>
             <p className="text-gray-600 mt-2">
-              {user.is_doctor ? 'Manage your patient consultations' : 'Connect with expert dermatologists'}
+              {user.is_doctor ? 'Manage your patient consultations' : 'Connect with medical specialists'}
             </p>
           </div>
           {!user.is_doctor && (

@@ -1,9 +1,10 @@
 import axios from 'axios';
 
-const API_URL = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
+export const API_URL = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
 
 const api = axios.create({
   baseURL: API_URL,
+  timeout: 60000,
 });
 
 // Add token to requests
@@ -19,7 +20,8 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
+    const isLoginAttempt = error.config?.url?.includes('/login');
+    if (error.response?.status === 401 && !isLoginAttempt && window.location.pathname !== '/login') {
       localStorage.removeItem('token');
       localStorage.removeItem('user');
       window.location.href = '/login';
@@ -52,10 +54,25 @@ export const getDoctors = () => api.get('/doctors');
 // Chatbot
 export const chat = (message) => api.post('/chat', { message });
 
-// Eye Disease
-export const predictEye = (formData) => api.post('/eye/predict', formData, {
-  headers: { 'Content-Type': 'multipart/form-data' }
-});
+// Brain MRI Oncology
+export const predictBrain = (formData) =>
+  api.post('/brain/predict', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  });
+export const getBrainHealth = () => api.get('/brain/health');
+
+// Eye Retinal Diagnostics
+export const predictEye = (formData) =>
+  api.post('/eye/predict', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  });
 export const getEyeHealth = () => api.get('/eye/health');
+
+// Bone Fracture Computer Vision
+export const predictBone = (formData) =>
+  api.post('/bone/predict', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  });
+export const getBoneHealth = () => api.get('/bone/health');
 
 export default api;

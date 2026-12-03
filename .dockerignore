@@ -1,0 +1,26 @@
+# Keep Cloud Build context minimal and exclude secrets, frontend, tests, and duplicate sub-repo artifacts
+.git/
+.github/
+.cache/
+.env
+.env.*
+__pycache__/
+*.py[cod]
+*$py.class
+*.db
+*.sqlite
+*.sqlite3
+instance/
+uploads/
+frontend/
+node_modules/
+notebooks/
+tests/
+brain_cancer_detection/
+eye_disease_detection/
+bone_fracture_detection/
+*.md
+!requirements.txt
+monitor_system.py
+create_retina_samples.py
+vercel.json

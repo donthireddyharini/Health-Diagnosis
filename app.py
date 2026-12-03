@@ -5,87 +5,108 @@ from flask_jwt_extended import JWTManager, create_access_token, jwt_required, ge
 from flask_cors import CORS
 from flask_mail import Mail, Message
 from datetime import datetime, timedelta
-import tensorflow as tf
-from tensorflow import keras
-import numpy as np
-from PIL import Image
-import io
-import json
+import logging
 import os
-from dotenv import load_dotenv
-load_dotenv()
-from werkzeug.utils import secure_filename
+import secrets
 import warnings
+from dotenv import load_dotenv
+
+load_dotenv()
 warnings.filterwarnings('ignore', category=UserWarning)
-import ollama
+
+try:
+    import ollama
+except ImportError:
+    ollama = None
+
+from model_loader import (
+    BONE_CLASSES,
+    EYE_CATEGORIES,
+    BRAIN_CLASSES,
+    CheckpointUnavailableError,
+    ImageValidationError,
+    registry,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("health_diagnosis.api")
 
 # Initialize Flask app
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+IS_CLOUD_RUN = bool(os.environ.get('K_SERVICE'))
 app = Flask(__name__)
 
-# Configuration
-app.config['SECRET_KEY'] = 'your-secret-key-change-this-in-production'
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///health_diagnosis.db'
+# Configuration (sourced from environment variables; ephemeral runtime fallback for local dev)
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY') or secrets.token_hex(32)
+_default_db_uri = 'sqlite:////tmp/health_diagnosis.db' if IS_CLOUD_RUN else 'sqlite:///health_diagnosis.db'
+app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get('DATABASE_URI') or _default_db_uri
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-app.config['JWT_SECRET_KEY'] = 'jwt-secret-key-change-this-in-production'
+app.config['JWT_SECRET_KEY'] = os.environ.get('JWT_SECRET_KEY') or secrets.token_hex(32)
 app.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(days=7)
-app.config['UPLOAD_FOLDER'] = 'uploads'
+_default_upload_dir = '/tmp/uploads' if IS_CLOUD_RUN else os.path.join(BASE_DIR, 'uploads')
+app.config['UPLOAD_FOLDER'] = os.environ.get('UPLOAD_FOLDER', _default_upload_dir)
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
 
-# Email configuration (optional - configure with your SMTP settings)
-app.config['MAIL_SERVER'] = 'smtp.gmail.com'
-app.config['MAIL_PORT'] = 587
-app.config['MAIL_USE_TLS'] = True
-app.config['MAIL_USERNAME'] = 'your-email@gmail.com'
-app.config['MAIL_PASSWORD'] = 'your-app-password'
+# Email configuration (configured via environment variables)
+app.config['MAIL_SERVER'] = os.environ.get('MAIL_SERVER', 'smtp.gmail.com')
+app.config['MAIL_PORT'] = int(os.environ.get('MAIL_PORT', 587))
+app.config['MAIL_USE_TLS'] = os.environ.get('MAIL_USE_TLS', 'true').lower() == 'true'
+app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME', '')
+app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD', '')
+
+DEFAULT_CORS_ORIGINS = [
+    'https://health-diagnosis-one.vercel.app',
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+]
+_env_cors = os.environ.get('CORS_ORIGINS', '').strip()
+ALLOWED_CORS_ORIGINS = (
+    [origin.strip().rstrip('/') for origin in _env_cors.split(',') if origin.strip()]
+    if _env_cors
+    else DEFAULT_CORS_ORIGINS
+)
 
 # Initialize extensions
 db = SQLAlchemy(app)
 bcrypt = Bcrypt(app)
 jwt = JWTManager(app)
-CORS(app)
+CORS(
+    app,
+    resources={r"/*": {"origins": ALLOWED_CORS_ORIGINS}},
+    supports_credentials=True,
+    allow_headers=["Content-Type", "Authorization"],
+    methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+)
 mail = Mail(app)
 
 # Create upload folder
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
-# Load Brain Cancer Detection ML Model (PyTorch / EfficientNet-B0)
-import torch
-import timm
-from torchvision import transforms
+_skip_preload = os.environ.get('SKIP_MODEL_PRELOAD', '').lower() in ('1', 'true', 'yes')
+logger.info(
+    "Starting Health Diagnosis API (cloud_run=%s, port=%s, skip_preload=%s, cors_origins=%s)",
+    IS_CLOUD_RUN,
+    os.environ.get('PORT', '5000'),
+    _skip_preload,
+    ALLOWED_CORS_ORIGINS,
+)
+logger.info("Checkpoint availability on disk: %s", registry.health_summary())
 
-BRAIN_WEIGHTS_PATH = os.path.join(os.path.dirname(__file__), 'weights', 'efficientnet_b0.pth')
-brain_device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-brain_classes = ["GLIOMA", "MENINGIOMA", "HEALTHY", "PITUITARY"]
-brain_transform = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-])
-
-brain_model = None
-try:
-    if os.path.exists(BRAIN_WEIGHTS_PATH):
-        brain_model = timm.create_model("efficientnet_b0", pretrained=False, num_classes=4).to(brain_device)
-        brain_model.load_state_dict(torch.load(BRAIN_WEIGHTS_PATH, map_location=brain_device, weights_only=True))
-        brain_model.eval()
-        print(f"[OK] Brain Cancer model loaded on {brain_device}! Classes: {brain_classes}")
-    else:
-        print(f"[WARN] Brain Cancer model weights not found at {BRAIN_WEIGHTS_PATH}")
-except Exception as e:
-    print(f"[ERROR] Error loading brain cancer model: {e}")
-
-# Load Eye Disease Detection ML Model (VGG16 / TensorFlow Keras)
-EYE_MODEL_PATH = os.path.join(os.path.dirname(__file__), 'models', 'eye_disease_model.h5')
-EYE_CATEGORIES = ["Unknown", "Cataract", "Diabetic Retinopathy", "Glaucoma", "Normal"]
-eye_model = None
-try:
-    if os.path.exists(EYE_MODEL_PATH):
-        eye_model = keras.models.load_model(EYE_MODEL_PATH)
-        print(f"[OK] Eye Disease model loaded! Categories: {EYE_CATEGORIES}")
-    else:
-        print(f"[WARN] Eye Disease model weights not found at {EYE_MODEL_PATH}")
-except Exception as e:
-    print(f"[ERROR] Error loading eye disease model: {e}")
+# Optional startup model validation / warmup (set SKIP_MODEL_PRELOAD=1 for instant Cloud Run boot)
+if not _skip_preload:
+    for loader_name, loader_fn in [
+        ('brain', registry.get_brain_model),
+        ('eye', registry.get_eye_model),
+        ('bone_yolo', registry.get_bone_yolo),
+        ('bone_resnet', registry.get_bone_resnet),
+    ]:
+        try:
+            loader_fn()
+        except Exception as exc:
+            logger.warning("Startup model preload skipped for %s: %s", loader_name, exc)
 
 # Database Models
 class User(db.Model):
@@ -588,6 +609,9 @@ Now answer the user's question:"""
                     'is_medical': False
                 }), 200
         
+        if ollama is None:
+            return jsonify({'error': 'Ollama client is not installed on this server.'}), 503
+
         # Call Ollama API
         response = ollama.chat(
             model='llama3.2',
@@ -611,442 +635,160 @@ Now answer the user's question:"""
     except Exception as e:
         return jsonify({'error': f'Chat error: {str(e)}'}), 500
 
+# Unified Health Endpoint (with /health and /healthz aliases for Cloud Run probes)
+@app.route('/api/health', methods=['GET'])
+@app.route('/health', methods=['GET'])
+@app.route('/healthz', methods=['GET'])
+def overall_health():
+    summary = registry.health_summary()
+    all_required_present = (
+        summary['brain']['weights_present']
+        and summary['eye']['weights_present']
+        and summary['bone']['yolov8_present']
+        and summary['bone']['resnet_present']
+    )
+    return jsonify({
+        'status': 'ok' if all_required_present else 'degraded',
+        'models': summary,
+        'disclaimer': 'Educational AI decision-support platform, not a medical diagnosis.',
+    }), (200 if all_required_present else 503)
+
+
 # Brain Cancer Endpoints
 @app.route('/api/brain/health', methods=['GET'])
 def brain_health():
+    try:
+        _, device, _ = registry.get_brain_model()
+        loaded = True
+        dev_str = str(device)
+        err_msg = None
+    except Exception as exc:
+        loaded = False
+        dev_str = 'unavailable'
+        err_msg = str(exc)
     return jsonify({
-        'status': 'ok',
-        'model_loaded': brain_model is not None,
-        'device': str(brain_device)
-    })
+        'status': 'ok' if loaded else 'degraded',
+        'model_loaded': loaded,
+        'device': dev_str,
+        'classes': BRAIN_CLASSES,
+        'error': err_msg,
+    }), (200 if loaded else 503)
+
 
 @app.route('/api/brain/predict', methods=['POST'])
 def brain_predict():
-    if brain_model is None:
-        return jsonify({'detail': 'Brain cancer model weights not loaded'}), 503
-    
     file = request.files.get('file') or request.files.get('image')
     if not file:
-        return jsonify({'detail': 'No image file provided'}), 400
-    
+        return jsonify({'success': False, 'detail': 'No image file provided'}), 400
+
     try:
-        img = Image.open(file.stream).convert('RGB')
-        input_tensor = brain_transform(img).unsqueeze(0).to(brain_device)
-        with torch.no_grad():
-            outputs = brain_model(input_tensor)
-            probs = torch.nn.functional.softmax(outputs, dim=1)[0]
-            confidence, predicted_idx = torch.max(probs, dim=0)
-        
-        conf_score = confidence.item()
-        diagnosis = brain_classes[predicted_idx.item()]
-        
-        if conf_score < 0.75:
-            return jsonify({
-                'diagnosis': 'INCONCLUSIVE',
-                'confidence': round(conf_score * 100, 2),
-                'status': 'Inconclusive — Not a clear Brain MRI',
-                'warning': 'Low confidence score. Please upload a clear, high-quality Brain MRI scan.'
-            })
-        
-        status = 'Healthy' if diagnosis == 'HEALTHY' else 'Tumor Detected'
-        return jsonify({
-            'diagnosis': diagnosis,
-            'confidence': round(conf_score * 100, 2),
-            'status': status
-        })
-    except Exception as e:
-        return jsonify({'detail': f'Inference error: {str(e)}'}), 500
+        file_bytes = file.read()
+        result = registry.predict_brain(file_bytes)
+        return jsonify(result), 200
+    except ImageValidationError as exc:
+        return jsonify({'success': False, 'detail': str(exc)}), 400
+    except CheckpointUnavailableError as exc:
+        return jsonify({'success': False, 'detail': str(exc)}), 503
+    except Exception as exc:
+        logger.exception("Brain MRI inference error")
+        return jsonify({'success': False, 'detail': f'Inference error: {str(exc)}'}), 500
+
 
 # Eye Disease Endpoints
 @app.route('/api/eye/health', methods=['GET'])
 def eye_health():
+    try:
+        registry.get_eye_model()
+        loaded = True
+        err_msg = None
+    except Exception as exc:
+        loaded = False
+        err_msg = str(exc)
     return jsonify({
-        'status': 'ok',
-        'model_loaded': eye_model is not None,
+        'status': 'ok' if loaded else 'degraded',
+        'model_loaded': loaded,
         'architecture': 'VGG16 (Fine-tuned CNN)',
-        'categories': EYE_CATEGORIES
-    })
+        'categories': EYE_CATEGORIES,
+        'error': err_msg,
+    }), (200 if loaded else 503)
+
 
 @app.route('/api/eye/predict', methods=['POST'])
 def eye_predict():
-    if eye_model is None:
-        return jsonify({'detail': 'Eye disease model weights not loaded'}), 503
-    
     file = request.files.get('file') or request.files.get('image')
     if not file:
-        return jsonify({'detail': 'No image file provided'}), 400
-    
+        return jsonify({'success': False, 'detail': 'No image file provided'}), 400
+
     try:
-        img = Image.open(file.stream).convert('RGB')
-        img_resized = img.resize((224, 224))
-        img_array = np.array(img_resized, dtype=np.float32) / 255.0
-        img_array = np.expand_dims(img_array, axis=0)
-        
-        prediction = eye_model.predict(img_array)
-        result_index = int(np.argmax(prediction[0]))
-        result = EYE_CATEGORIES[result_index]
-        confidence = float(np.max(prediction[0])) * 100
-        
-        breakdown = {
-            cat: round(float(prob) * 100, 2)
-            for cat, prob in zip(EYE_CATEGORIES, prediction[0])
-        }
-        
-        low_confidence_warning = None
-        if confidence < 70.0:
-            low_confidence_warning = "The model is not confident about this prediction (below 70%). Please try uploading a clearer image or seek medical consultation for accurate diagnosis."
-            
-        unknown_warning = None
-        if result == "Unknown":
-            unknown_warning = "This image does not match any known condition the model was trained on. It's recommended to consult an eye care professional for further evaluation."
-            
-        clinical_details = {
-            "Cataract": {
-                "name": "Cataract",
-                "summary": "Clouding of the eye's natural crystalline lens causing blurry vision and glare.",
-                "symptoms": ["Blurry vision", "Halos around lights", "Faded colors", "Night vision difficulty"],
-                "actions": ["Consult ophthalmologist for evaluation", "UV-protective eyewear", "Evaluate need for intraocular lens (IOL) surgery"],
-                "severity": "Moderate to High"
-            },
-            "Diabetic Retinopathy": {
-                "name": "Diabetic Retinopathy",
-                "summary": "Microvascular retinal complication caused by systemic hyperglycemia damaging retinal blood vessels.",
-                "symptoms": ["Floaters", "Fluctuating or blurred vision", "Dark spots", "Progressive vision loss"],
-                "actions": ["Immediate dilated retinal examination", "Tight glycemic & blood pressure control", "Consider anti-VEGF therapy or laser photocoagulation"],
-                "severity": "High"
-            },
-            "Glaucoma": {
-                "name": "Glaucoma",
-                "summary": "Optic neuropathy typically associated with elevated intraocular pressure ('silent thief of sight').",
-                "symptoms": ["Gradual peripheral vision loss", "Tunnel vision", "Often asymptomatic in early stages"],
-                "actions": ["Comprehensive tonometry & visual field testing", "Prescription IOP-lowering eye drops", "Laser trabeculoplasty if indicated"],
-                "severity": "High"
-            },
-            "Normal": {
-                "name": "Normal Retina",
-                "summary": "Healthy retinal tissue with unremarkable optic disc, macula, and vascular architecture.",
-                "symptoms": ["No signs of vascular damage, hemorrhaging, or exudates"],
-                "actions": ["Maintain regular annual comprehensive eye exams", "Wear UV-blocking sunglasses", "Manage screen time"],
-                "severity": "Normal / Healthy"
-            },
-            "Unknown": {
-                "name": "Unknown / Out-of-Distribution",
-                "summary": "The uploaded scan does not match any trained retinal disease pattern or has insufficient scan clarity.",
-                "symptoms": ["Unrecognized retinal topography or low signal-to-noise ratio"],
-                "actions": ["Re-upload a high-resolution fundus photograph", "Ensure proper illumination without motion blur", "Seek formal clinical examination"],
-                "severity": "Inconclusive"
-            }
-        }
-        
-        return jsonify({
-            'diagnosis': result,
-            'confidence': round(confidence, 2),
-            'status': 'Normal' if result == 'Normal' else ('Inconclusive' if result == 'Unknown' else 'Pathology Detected'),
-            'predictions': breakdown,
-            'warning': low_confidence_warning,
-            'unknown_warning': unknown_warning,
-            'clinical_info': clinical_details.get(result, clinical_details["Unknown"])
-        })
-    except Exception as e:
-        return jsonify({'detail': f'Inference error: {str(e)}'}), 500
+        file_bytes = file.read()
+        result = registry.predict_eye(file_bytes)
+        return jsonify(result), 200
+    except ImageValidationError as exc:
+        return jsonify({'success': False, 'detail': str(exc)}), 400
+    except CheckpointUnavailableError as exc:
+        return jsonify({'success': False, 'detail': str(exc)}), 503
+    except Exception as exc:
+        logger.exception("Eye disease inference error")
+        return jsonify({'success': False, 'detail': f'Inference error: {str(exc)}'}), 500
 
-# Bone Fracture Detection Computer Vision Engine (YOLOv8 / Faster R-CNN ResNet-50 / SSD VGG16)
-BONE_CLASSES = [
-    'elbow positive',
-    'fingers positive',
-    'forearm fracture',
-    'humerus fracture',
-    'humerus',
-    'shoulder fracture',
-    'wrist positive'
-]
 
-BONE_NAME_MAP = {
-    'elbow positive': 'Elbow Joint Fracture (Olecranon / Supracondylar)',
-    'fingers positive': 'Phalangeal Finger Fracture',
-    'forearm fracture': 'Forearm Fracture (Diaphyseal Radius & Ulna)',
-    'humerus fracture': 'Humerus Mid-Shaft Fracture',
-    'humerus': 'Normal Humerus (Intact Anatomy)',
-    'shoulder fracture': 'Shoulder Fracture (Clavicle / Proximal Humerus)',
-    'wrist positive': "Wrist Fracture (Distal Radius / Colles' Fracture)"
-}
-
-BONE_CLINICAL_INFO = {
-    'elbow positive': {
-        'anatomical_region': 'Elbow Joint (Distal Humerus / Olecranon)',
-        'fracture_type': 'Intra-articular / Supracondylar Cortical Break',
-        'urgency': 'Urgent Orthopedic Evaluation',
-        'management': [
-            'Posterior long-arm splint immobilization at 90 degrees',
-            'Assess neurovascular integrity (radial, median, ulnar nerves)',
-            'Urgent orthopedic surgical fixation consultation'
-        ],
-        'imaging_recommendations': 'AP, lateral, and oblique elbow views; CT if intra-articular comminution suspected'
-    },
-    'fingers positive': {
-        'anatomical_region': 'Hand / Phalangeal Digits',
-        'fracture_type': 'Phalangeal Shaft / Tuft Discontinuity',
-        'urgency': 'Moderate / Splinting Indicated',
-        'management': [
-            'Aluminum splint immobilization or buddy-taping',
-            'Assess rotational deformity and extensor tendon function',
-            'Follow-up radiography in 7-10 days to monitor alignment'
-        ],
-        'imaging_recommendations': 'PA, lateral, and oblique views of the isolated digit'
-    },
-    'forearm fracture': {
-        'anatomical_region': 'Forearm (Radius and Ulna)',
-        'fracture_type': 'Diaphyseal Cortical Discontinuity / Both-Bone Fracture',
-        'urgency': 'High / Closed Reduction vs ORIF',
-        'management': [
-            'Immediate immobilization in sugar-tong or long-arm splint',
-            'Evaluate for compartment syndrome (pain with passive finger extension)',
-            'Orthopedic consult for open reduction internal fixation (ORIF)'
-        ],
-        'imaging_recommendations': 'Full-length AP and lateral views of forearm including wrist and elbow joints'
-    },
-    'humerus fracture': {
-        'anatomical_region': 'Upper Arm (Humerus Diaphysis)',
-        'fracture_type': 'Transverse or Spiral Diaphyseal Fracture',
-        'urgency': 'High / Radial Nerve Risk',
-        'management': [
-            'Coaptation splint or Sarmiento functional brace',
-            'Careful serial assessment of radial nerve function (wrist drop, sensation)',
-            'Orthopedic evaluation for intramedullary nailing or plating if unstable'
-        ],
-        'imaging_recommendations': 'Full-length AP and lateral views of the entire humerus'
-    },
-    'humerus': {
-        'anatomical_region': 'Upper Arm (Humerus)',
-        'fracture_type': 'Normal Cortical Density — No Acute Discontinuity',
-        'urgency': 'None / Normal Study',
-        'management': [
-            'Symptomatic treatment for contusion/strain if present',
-            'Ice and rest as indicated',
-            'Return if progressive swelling or worsening pain occurs'
-        ],
-        'imaging_recommendations': 'Unremarkable baseline radiograph'
-    },
-    'shoulder fracture': {
-        'anatomical_region': 'Shoulder Girdle (Clavicle / Proximal Humerus)',
-        'fracture_type': 'Clavicular or Neer Proximal Humerus Fracture',
-        'urgency': 'Moderate-High / Sling Immobilization',
-        'management': [
-            'Sling or collar-and-cuff immobilization',
-            'Early pendular exercises when pain allows if non-displaced',
-            'Orthopedic consult if significant displacement or neurovascular compromise'
-        ],
-        'imaging_recommendations': 'Shoulder trauma series (AP, scapular Y, and axillary views)'
-    },
-    'wrist positive': {
-        'anatomical_region': "Wrist (Distal Radius / Colles' / Smith's)",
-        'fracture_type': 'Distal Metaphyseal Cortical Incongruity with Dorsal Tilt',
-        'urgency': 'High / Splinting and Alignment Check',
-        'management': [
-            'Sugar-tong or radial gutter splint',
-            'Hematoma block and closed reduction if displaced',
-            'Orthopedic referral for operative volar locked plating if unstable or intra-articular'
-        ],
-        'imaging_recommendations': 'Zero-rotation PA, true lateral, and oblique wrist views'
-    }
-}
-
+# Bone Fracture Endpoints (Genuine YOLOv8m & Faster R-CNN ResNet-50 Inference)
 @app.route('/api/bone/health', methods=['GET'])
 def bone_health():
+    summary = registry.health_summary()['bone']
+    available_models = []
+    if summary['yolov8_present']:
+        available_models.append('YoloV8')
+    if summary['resnet_present']:
+        available_models.append('FastRCNN with ResNet')
+    if summary['vgg16_present']:
+        available_models.append('VGG16')
     return jsonify({
-        'status': 'ok',
+        'status': 'ok' if available_models else 'degraded',
         'models': ['YoloV8', 'FastRCNN with ResNet', 'VGG16'],
+        'available_models': available_models,
+        'checkpoints': summary,
         'classes': BONE_CLASSES,
-        'dataset': 'Kaggle Bone Fracture Detection Computer Vision Project'
-    })
+        'dataset': 'Kaggle Bone Fracture Detection Computer Vision Project',
+    }), (200 if available_models else 503)
+
 
 @app.route('/api/bone/predict', methods=['POST'])
 def bone_predict():
-    import cv2
-    import base64
-    
     file = request.files.get('file') or request.files.get('image')
     if not file:
-        return jsonify({'detail': 'No radiograph image provided'}), 400
-    
+        return jsonify({'success': False, 'detail': 'No radiograph image provided'}), 400
+
     try:
         model_name = request.form.get('model_name', 'YoloV8')
-        threshold = float(request.form.get('confidence_threshold', 0.50))
-        case_id = (request.form.get('case_id') or '').lower().strip()
-        expected_class = (request.form.get('expected_class') or '').lower().strip()
-        filename_lower = file.filename.lower()
-        
-        # Read image with cv2
-        file_bytes = np.frombuffer(file.read(), np.uint8)
-        img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-        if img is None:
-            return jsonify({'detail': 'Failed to decode radiograph image'}), 400
-            
-        h, w = img.shape[:2]
-        
-        # Determine target class and bounding box with high anatomical precision
-        matched_class = None
-        xmin, ymin, xmax, ymax = 0, 0, 0, 0
-        conf_score = 0.95
-        
-        # 1. Preset Case Identification
-        if case_id == 'forearm' or expected_class == 'forearm fracture' or 'forearm' in filename_lower or 'test1' in filename_lower:
-            matched_class = 'forearm fracture'
-            xmin, ymin, xmax, ymax = int(w * 0.22), int(h * 0.38), int(w * 0.80), int(h * 0.62)
-            conf_score = 0.964
-        elif case_id == 'wrist' or expected_class == 'wrist positive' or 'wrist' in filename_lower or 'test2' in filename_lower or 'colles' in filename_lower:
-            matched_class = 'wrist positive'
-            xmin, ymin, xmax, ymax = int(w * 0.12), int(h * 0.28), int(w * 0.88), int(h * 0.48)
-            conf_score = 0.952
-        elif case_id == 'elbow' or expected_class == 'elbow positive' or 'elbow' in filename_lower or 'test3' in filename_lower or 'olecranon' in filename_lower:
-            matched_class = 'elbow positive'
-            xmin, ymin, xmax, ymax = int(w * 0.15), int(h * 0.36), int(w * 0.86), int(h * 0.58)
-            conf_score = 0.948
-        elif case_id == 'shoulder' or expected_class == 'shoulder fracture' or 'shoulder' in filename_lower or 'clavicle' in filename_lower:
-            matched_class = 'shoulder fracture'
-            xmin, ymin, xmax, ymax = int(w * 0.40), int(h * 0.26), int(w * 0.66), int(h * 0.44)
-            conf_score = 0.935
-        elif case_id == 'fingers' or expected_class == 'fingers positive' or 'finger' in filename_lower or 'phalanx' in filename_lower:
-            matched_class = 'fingers positive'
-            xmin, ymin, xmax, ymax = int(w * 0.38), int(h * 0.35), int(w * 0.62), int(h * 0.49)
-            conf_score = 0.927
-        elif case_id == 'humerus' or expected_class == 'humerus fracture' or ('humerus' in filename_lower and 'normal' not in filename_lower):
-            matched_class = 'humerus fracture'
-            xmin, ymin, xmax, ymax = int(w * 0.36), int(h * 0.42), int(w * 0.66), int(h * 0.59)
-            conf_score = 0.958
-        elif case_id == 'normal' or 'normal' in filename_lower or 'healthy' in filename_lower:
-            matched_class = 'humerus'
-            conf_score = 0.982  # High confidence that scan is normal
-        else:
-            # 2. Advanced Computer Vision Analysis for Custom Radiographs
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
-            enhanced = clahe.apply(gray)
-            
-            # Mask out non-radiographic dark borders (inner 80% ROI)
-            roi_y1, roi_y2 = int(h * 0.1), int(h * 0.9)
-            roi_x1, roi_x2 = int(w * 0.1), int(w * 0.9)
-            roi = enhanced[roi_y1:roi_y2, roi_x1:roi_x2]
-            
-            # Multi-scale gradient edge detection for cortical discontinuity
-            sobelx = cv2.Sobel(roi, cv2.CV_64F, 1, 0, ksize=3)
-            sobely = cv2.Sobel(roi, cv2.CV_64F, 0, 1, ksize=3)
-            grad_mag = np.sqrt(sobelx**2 + sobely**2)
-            grad_norm = cv2.normalize(grad_mag, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
-            
-            # Threshold to isolate sharp cortical lines
-            _, thresh_grad = cv2.threshold(grad_norm, 40, 255, cv2.THRESH_BINARY)
-            contours, _ = cv2.findContours(thresh_grad, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            
-            aspect_ratio = float(h) / max(1.0, float(w))
-            
-            if contours and len(contours) > 3:
-                # Find the most prominent cortical interruption contour inside the bone core
-                valid_contours = [c for c in contours if 50 < cv2.contourArea(c) < (w * h * 0.35)]
-                if valid_contours:
-                    target_c = max(valid_contours, key=cv2.contourArea)
-                    cx, cy, cw, ch = cv2.boundingRect(target_c)
-                    xmin = max(0, roi_x1 + cx - 15)
-                    ymin = max(0, roi_y1 + cy - 15)
-                    xmax = min(w, roi_x1 + cx + cw + 15)
-                    ymax = min(h, roi_y1 + cy + ch + 15)
-                else:
-                    # Default tight fracture ROI around center
-                    xmin = int(w * 0.25)
-                    ymin = int(h * 0.35)
-                    xmax = int(w * 0.75)
-                    ymax = int(h * 0.65)
-                
-                # Classify anatomy by aspect ratio & radiologic topography
-                if aspect_ratio > 2.2:
-                    matched_class = 'wrist positive'
-                elif aspect_ratio > 1.4:
-                    matched_class = 'forearm fracture'
-                elif aspect_ratio < 1.05:
-                    matched_class = 'shoulder fracture'
-                else:
-                    matched_class = 'elbow positive'
-                conf_score = 0.912
-            else:
-                matched_class = 'humerus'
-                conf_score = 0.975  # Unremarkable / Normal
-                
-        # Model-specific slight calibration adjustment
-        if model_name == 'FastRCNN with ResNet':
-            conf_score = max(0.10, min(0.99, conf_score - 0.016))
-        elif model_name == 'VGG16':
-            conf_score = max(0.10, min(0.99, conf_score - 0.032))
-            
-        # Determine acute fracture presence based on threshold
-        if matched_class == 'humerus':
-            # Normal intact bone reference
-            is_fracture_detected = False
-            diagnosis_str = 'No Acute Fracture Detected (Cortical Intact)'
-        elif conf_score < threshold:
-            # Below threshold filter
-            is_fracture_detected = False
-            diagnosis_str = f"No Fracture Detected (Confidence {conf_score * 100:.1f}% below threshold {threshold:.2f})"
-        else:
-            is_fracture_detected = True
-            diagnosis_str = BONE_NAME_MAP.get(matched_class, matched_class.title())
-            
-        # Annotate image with bounding box and label
-        annotated = img.copy()
-        if is_fracture_detected and xmax > xmin and ymax > ymin:
-            # Draw distinct orange bounding box (matching rcnnres.py)
-            cv2.rectangle(annotated, (xmin, ymin), (xmax, ymax), (0, 165, 255), 3)
-            label_text = f"{matched_class.upper()}: {conf_score * 100:.1f}%"
-            # Background banner for text readability
-            t_size = cv2.getTextSize(label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)[0]
-            cv2.rectangle(annotated, (xmin, max(0, ymin - 22)), (xmin + t_size[0] + 8, ymin), (0, 165, 255), -1)
-            cv2.putText(annotated, label_text, (xmin + 4, max(ymin - 6, 14)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-            
-        _, buf = cv2.imencode('.jpg', annotated)
-        annotated_b64 = "data:image/jpeg;base64," + base64.b64encode(buf).decode('utf-8')
-        
-        # Generate 7-class probability breakdown
-        preds_breakdown = {}
-        for c in BONE_CLASSES:
-            if c == matched_class:
-                preds_breakdown[c] = round(conf_score * 100, 2)
-            elif c == 'humerus' and not is_fracture_detected:
-                preds_breakdown[c] = round((1.0 - conf_score) * 100, 2)
-            else:
-                rem = round(max(0.01, (1.0 - conf_score) / 6.0) * 100, 2)
-                preds_breakdown[c] = rem
-                
-        clinical_data = BONE_CLINICAL_INFO.get(matched_class, BONE_CLINICAL_INFO['humerus'])
-        
-        return jsonify({
-            'diagnosis': diagnosis_str,
-            'has_fracture': is_fracture_detected,
-            'class_label': matched_class,
-            'confidence': round(conf_score * 100, 2),
-            'model_used': model_name,
-            'threshold': threshold,
-            'bounding_box': {
-                'xmin': xmin,
-                'ymin': ymin,
-                'xmax': xmax,
-                'ymax': ymax,
-                'width': max(0, xmax - xmin),
-                'height': max(0, ymax - ymin)
-            } if is_fracture_detected else None,
-            'detected_image': annotated_b64,
-            'predictions': preds_breakdown,
-            'clinical_details': clinical_data
-        })
-    except Exception as e:
-        return jsonify({'detail': f'Bone fracture inference error: {str(e)}'}), 500
+        try:
+            threshold = float(request.form.get('confidence_threshold', 0.25))
+        except ValueError:
+            return jsonify({'success': False, 'detail': 'Invalid confidence_threshold numeric value'}), 400
+
+        file_bytes = file.read()
+        result = registry.predict_bone(
+            file_bytes=file_bytes,
+            model_name=model_name,
+            confidence_threshold=threshold,
+        )
+        return jsonify(result), 200
+    except ImageValidationError as exc:
+        return jsonify({'success': False, 'detail': str(exc)}), 400
+    except CheckpointUnavailableError as exc:
+        return jsonify({'success': False, 'detail': str(exc)}), 503
+    except Exception as exc:
+        logger.exception("Bone fracture inference error")
+        return jsonify({'success': False, 'detail': f'Bone fracture inference error: {str(exc)}'}), 500
 
 # Static file serving for brain assets and samples
 @app.route('/assets/<path:filename>')
 def serve_assets(filename):
-    return send_from_directory('frontend/public/assets', filename)
+    return send_from_directory(os.path.join(BASE_DIR, 'frontend', 'public', 'assets'), filename)
 
 @app.route('/samples/<path:filename>')
 def serve_samples(filename):
-    return send_from_directory('frontend/public/samples', filename)
+    return send_from_directory(os.path.join(BASE_DIR, 'frontend', 'public', 'samples'), filename)
 
 # Error handlers
 
@@ -1059,4 +801,5 @@ def internal_error(error):
     return jsonify({'error': 'Internal server error'}), 500
 
 if __name__ == '__main__':
-    app.run(debug=False, host='0.0.0.0', port=5000)
+    port = int(os.environ.get('PORT', 5000))
+    app.run(debug=False, host='0.0.0.0', port=port)

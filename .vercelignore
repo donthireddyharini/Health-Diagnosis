@@ -1,0 +1,26 @@
+# Exclude backend Python code, weights, databases, secrets, and local build caches from Vercel upload
+/.env
+/.env.*
+/.git
+/.github
+/.cache
+/__pycache__
+/weights
+/models
+/instance
+/uploads
+/logs
+/scripts
+/current_cloudflare_url.txt
+/tests
+/notebooks
+/brain_cancer_detection
+/eye_disease_detection
+/bone_fracture_detection
+/frontend/node_modules
+/frontend/build
+/*.py
+/*.md
+/Dockerfile
+/.dockerignore
+/requirements.txt
